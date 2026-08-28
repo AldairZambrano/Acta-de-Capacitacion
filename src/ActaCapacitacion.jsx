@@ -320,7 +320,7 @@ export default function ActaCapacitacion() {
 
                 <tr>
                   <td className="field-label" colSpan={2}>CAPACITADOR</td>
-                  <td className="section-header" colSpan={2}>APP SIOMA</td>
+                  <td className="section-header red-bar" colSpan={2}>APP SIOMA</td>
                 </tr>
                 <tr>
                   <td className="field-value" colSpan={2}>{form.capacitador || "\u00A0"}</td>
@@ -332,7 +332,7 @@ export default function ActaCapacitacion() {
                 </tr>
                 <tr>
                   <td className="field-value" colSpan={2}>{form.cargo || "\u00A0"}</td>
-                  <td className="section-header" colSpan={2}>JACO</td>
+                  <td className="section-header red-bar" colSpan={2}>JACO</td>
                 </tr>
 
                 <tr>
@@ -345,7 +345,7 @@ export default function ActaCapacitacion() {
                 </tr>
                 <tr>
                   <td className="field-label" colSpan={2}>MOTIVO DE LA CAPACITACION</td>
-                  <td className="section-header" colSpan={2}>SIOMA WEB</td>
+                  <td className="section-header red-bar" colSpan={2}>SIOMA WEB</td>
                 </tr>
                 <tr>
                   <td colSpan={2}>
