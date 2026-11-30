@@ -1,8 +1,13 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import html2canvas from "html2canvas";
 import jsPDF from "jspdf";
 import SignaturePad from "./SignaturedPad";
+import { addToOutbox, getOutbox, removeFromOutbox } from "./outbox";
+import { endpointReady, sendViaEndpoint } from "./mailConfig";
 import "./index.css";
+
+// El logo vive en /public, así que se referencia por URL (respeta el base path).
+const logoSioma = import.meta.env.BASE_URL + "logo-sioma.png";
 
 const emptyAttendee = () => ({ nombre: "", cargo: "", firma: null });
 
@@ -18,10 +23,21 @@ function fmtHora(v) {
   h = h % 12 || 12;
   return `${h}:${String(min).padStart(2, "0")} ${ampm}`;
 }
+function isValidEmail(v) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || "").trim());
+}
 
 export default function ActaCapacitacion() {
   const actaRef = useRef(null);
   const [generating, setGenerating] = useState(false);
+
+  // ---- Estado de conexión y cola de envío ----
+  const [online, setOnline] = useState(
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  const [email, setEmail] = useState("");
+  const [outbox, setOutbox] = useState([]);
+  const [flashMsg, setFlashMsg] = useState("");
 
   const [form, setForm] = useState({
     consecutivo: "",
@@ -107,33 +123,101 @@ export default function ActaCapacitacion() {
 
   const rowsToRender = Math.max(attendees.length, 8);
 
+  // ---- Cola de envío ----
+  const refreshOutbox = useCallback(async () => {
+    try {
+      setOutbox(await getOutbox());
+    } catch (e) {
+      console.error("No se pudo leer la cola:", e);
+    }
+  }, []);
+
+  const flushOutbox = useCallback(async () => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    if (!endpointReady()) return; // sin backend configurado no hay envío automático
+    let list;
+    try {
+      list = await getOutbox();
+    } catch {
+      return;
+    }
+    let enviados = 0;
+    for (const item of list) {
+      try {
+        await sendViaEndpoint(item);
+        await removeFromOutbox(item.id);
+        enviados++;
+      } catch (e) {
+        // Dejar en la cola para el próximo intento.
+        console.warn("Envío pendiente, se reintentará:", e.message);
+      }
+    }
+    await refreshOutbox();
+    if (enviados > 0) {
+      setFlashMsg(`${enviados} acta(s) enviada(s) por correo.`);
+      setTimeout(() => setFlashMsg(""), 4000);
+    }
+  }, [refreshOutbox]);
+
+  // Carga inicial + escucha de conexión.
+  useEffect(() => {
+    refreshOutbox();
+    const goOnline = () => {
+      setOnline(true);
+      flushOutbox();
+    };
+    const goOffline = () => setOnline(false);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    if (navigator.onLine) flushOutbox();
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, [refreshOutbox, flushOutbox]);
+
+  // ---- Generación del PDF ----
+  const buildPdf = async () => {
+    const canvas = await html2canvas(actaRef.current, {
+      scale: 2,
+      backgroundColor: "#ffffff",
+      useCORS: true,
+    });
+    const imgData = canvas.toDataURL("image/png");
+    const pdf = new jsPDF("p", "mm", "a4");
+    const pageWidth = pdf.internal.pageSize.getWidth();
+    const pageHeight = pdf.internal.pageSize.getHeight();
+    const imgW = pageWidth;
+    const imgH = (canvas.height * imgW) / canvas.width;
+
+    if (imgH <= pageHeight) {
+      pdf.addImage(imgData, "PNG", 0, 0, imgW, imgH);
+    } else {
+      let heightLeft = imgH;
+      let position = 0;
+      pdf.addImage(imgData, "PNG", 0, position, imgW, imgH);
+      heightLeft -= pageHeight;
+      while (heightLeft > 0) {
+        position = heightLeft - imgH;
+        pdf.addPage();
+        pdf.addImage(imgData, "PNG", 0, position, imgW, imgH);
+        heightLeft -= pageHeight;
+      }
+    }
+    return pdf;
+  };
+
+  const pdfFilename = () => {
+    const name = form.consecutivo || "acta";
+    return `Acta_Capacitacion_${name.replace(/\s+/g, "_")}.pdf`;
+  };
+
+  // Solo descargar el PDF (comportamiento original).
   const generatePdf = async () => {
     setGenerating(true);
     try {
-      const canvas = await html2canvas(actaRef.current, { scale: 2, backgroundColor: "#ffffff" });
-      const imgData = canvas.toDataURL("image/png");
-      const pdf = new jsPDF("p", "mm", "a4");
-      const pageWidth = pdf.internal.pageSize.getWidth();
-      const pageHeight = pdf.internal.pageSize.getHeight();
-      const imgW = pageWidth;
-      const imgH = (canvas.height * imgW) / canvas.width;
-
-      if (imgH <= pageHeight) {
-        pdf.addImage(imgData, "PNG", 0, 0, imgW, imgH);
-      } else {
-        let heightLeft = imgH;
-        let position = 0;
-        pdf.addImage(imgData, "PNG", 0, position, imgW, imgH);
-        heightLeft -= pageHeight;
-        while (heightLeft > 0) {
-          position = heightLeft - imgH;
-          pdf.addPage();
-          pdf.addImage(imgData, "PNG", 0, position, imgW, imgH);
-          heightLeft -= pageHeight;
-        }
-      }
-      const name = form.consecutivo || "acta";
-      pdf.save(`Acta_Capacitacion_${name.replace(/\s+/g, "_")}.pdf`);
+      const pdf = await buildPdf();
+      pdf.save(pdfFilename());
     } catch (err) {
       alert("Ocurrió un error generando el PDF: " + err.message);
       console.error(err);
@@ -142,12 +226,96 @@ export default function ActaCapacitacion() {
     }
   };
 
+  // Generar + guardar en la cola para enviar al correo (ahora o al reconectar).
+  const generateAndQueue = async () => {
+    if (!isValidEmail(email)) {
+      alert("Escribe un correo destino válido antes de enviar.");
+      return;
+    }
+    setGenerating(true);
+    try {
+      const pdf = await buildPdf();
+      const filename = pdfFilename();
+      pdf.save(filename); // guardar copia local también
+      const item = {
+        id:
+          (crypto && crypto.randomUUID && crypto.randomUUID()) ||
+          String(Date.now()) + Math.random(),
+        email: email.trim(),
+        filename,
+        consecutivo: form.consecutivo || "",
+        subject: `Acta de capacitación ${form.consecutivo || ""}`.trim(),
+        createdAt: Date.now(),
+        pdf: pdf.output("datauristring"),
+      };
+      await addToOutbox(item);
+      await refreshOutbox();
+
+      if (endpointReady() && navigator.onLine) {
+        setFlashMsg("Acta en cola. Intentando enviar…");
+        await flushOutbox();
+      } else if (!endpointReady()) {
+        setFlashMsg(
+          "Acta guardada en la cola. Configura el backend o usa “Abrir borrador” para enviarla."
+        );
+        setTimeout(() => setFlashMsg(""), 6000);
+      } else {
+        setFlashMsg("Sin conexión: el acta se enviará sola cuando vuelva el internet.");
+        setTimeout(() => setFlashMsg(""), 6000);
+      }
+    } catch (err) {
+      alert("Ocurrió un error: " + err.message);
+      console.error(err);
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  // Respaldo sin backend: descarga el PDF y abre el borrador de correo.
+  const openDraft = (item) => {
+    const a = document.createElement("a");
+    a.href = item.pdf;
+    a.download = item.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    const subject = encodeURIComponent(item.subject || "Acta de capacitación");
+    const body = encodeURIComponent(
+      "Adjunto el acta de reunión y capacitación en PDF (se acaba de descargar; adjúntala a este correo)."
+    );
+    window.location.href = `mailto:${item.email}?subject=${subject}&body=${body}`;
+  };
+
+  const downloadItem = (item) => {
+    const a = document.createElement("a");
+    a.href = item.pdf;
+    a.download = item.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const deleteItem = async (item) => {
+    if (!confirm(`¿Quitar de la cola el acta para ${item.email}?`)) return;
+    await removeFromOutbox(item.id);
+    await refreshOutbox();
+  };
+
   return (
     <div className="app-root">
       <h1 className="app-title">Generador de Acta de Reunión y Capacitación</h1>
       <p className="app-sub">
         Llena los campos a la izquierda — la vista previa a la derecha se actualiza sola.
       </p>
+
+      <div className={`net-banner ${online ? "on" : "off"}`}>
+        <span className="net-dot" />
+        {online ? "Con conexión" : "Sin conexión — puedes seguir trabajando; se guarda todo"}
+        {outbox.length > 0 && (
+          <span className="net-queue">· {outbox.length} en cola</span>
+        )}
+      </div>
+      {flashMsg && <div className="flash-msg">{flashMsg}</div>}
 
       <div className="layout">
         {/* ============ FORM ============ */}
@@ -237,9 +405,61 @@ export default function ActaCapacitacion() {
             + Agregar asistente
           </button>
 
-          <button type="button" id="genPdfBtn" disabled={generating} onClick={generatePdf}>
-            {generating ? "Generando PDF..." : "Generar PDF del acta"}
+          <h2>Envío por correo</h2>
+          <label>Correo del destinatario</label>
+          <input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="destinatario@correo.com"
+            inputMode="email"
+            autoComplete="email"
+          />
+          <p className="hint-small">
+            El acta se guarda en la cola y, al haber internet, se envía sola a este correo.
+          </p>
+
+          <button type="button" id="genPdfBtn" disabled={generating} onClick={generateAndQueue}>
+            {generating ? "Procesando…" : "Generar y enviar al correo"}
           </button>
+          <button type="button" id="downloadOnlyBtn" disabled={generating} onClick={generatePdf}>
+            Solo descargar PDF
+          </button>
+
+          {/* ---- Cola de pendientes ---- */}
+          {outbox.length > 0 && (
+            <div className="outbox">
+              <h2>Pendientes por enviar ({outbox.length})</h2>
+              {outbox.map((item) => (
+                <div className="outbox-item" key={item.id}>
+                  <div className="outbox-info">
+                    <strong>{item.consecutivo || "Acta"}</strong>
+                    <span>{item.email}</span>
+                    <span className="outbox-date">
+                      {new Date(item.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="outbox-actions">
+                    {endpointReady() ? (
+                      <button type="button" className="ob-btn" onClick={flushOutbox}>
+                        Reintentar envío
+                      </button>
+                    ) : (
+                      <button type="button" className="ob-btn" onClick={() => openDraft(item)}>
+                        Abrir borrador
+                      </button>
+                    )}
+                    <button type="button" className="ob-btn ghost" onClick={() => downloadItem(item)}>
+                      Descargar
+                    </button>
+                    <button type="button" className="ob-btn del" onClick={() => deleteItem(item)}>
+                      Quitar
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* ============ PREVIEW ============ */}
@@ -249,9 +469,7 @@ export default function ActaCapacitacion() {
           <div id="acta" ref={actaRef}>
             <div className="band-top" />
             <div className="brand-row">
-              <div className="logo">
-                <span className="dot">&#10047;</span> SIOMA
-              </div>
+              <img className="brand-logo" src={logoSioma} alt="SIOMA" crossOrigin="anonymous" />
             </div>
 
             <table className="acta-table">
@@ -267,19 +485,19 @@ export default function ActaCapacitacion() {
                     <br />
                     CAPACITACION
                   </td>
-                  <td style={{ width: "16%" }} className="field-value">{form.consecutivo || "\u00A0"}</td>
+                  <td style={{ width: "16%" }} className="field-value">{form.consecutivo || " "}</td>
                   <td style={{ width: "12%" }} className="field-label">FECHA</td>
-                  <td style={{ width: "20%" }} className="field-value">{fmtFecha(form.fecha) || "\u00A0"}</td>
+                  <td style={{ width: "20%" }} className="field-value">{fmtFecha(form.fecha) || " "}</td>
                 </tr>
                 <tr>
                   <td className="field-label" colSpan={2}>&nbsp;</td>
                   <td className="field-label">HORA DE INICIO</td>
-                  <td className="field-value">{fmtHora(form.hora) || "\u00A0"}</td>
+                  <td className="field-value">{fmtHora(form.hora) || " "}</td>
                 </tr>
                 <tr>
                   <td className="field-label" colSpan={2}>&nbsp;</td>
                   <td className="field-label">LUGAR</td>
-                  <td className="field-value">{form.lugar || "\u00A0"}</td>
+                  <td className="field-value">{form.lugar || " "}</td>
                 </tr>
 
                 <tr>
@@ -323,7 +541,7 @@ export default function ActaCapacitacion() {
                   <td className="section-header red-bar" colSpan={2}>APP SIOMA</td>
                 </tr>
                 <tr>
-                  <td className="field-value" colSpan={2}>{form.capacitador || "\u00A0"}</td>
+                  <td className="field-value" colSpan={2}>{form.capacitador || " "}</td>
                   <td colSpan={2}>{desc.appsioma}</td>
                 </tr>
                 <tr>
@@ -331,7 +549,7 @@ export default function ActaCapacitacion() {
                   <td className="field-label" colSpan={2}>&nbsp;</td>
                 </tr>
                 <tr>
-                  <td className="field-value" colSpan={2}>{form.cargo || "\u00A0"}</td>
+                  <td className="field-value" colSpan={2}>{form.cargo || " "}</td>
                   <td className="section-header red-bar" colSpan={2}>JACO</td>
                 </tr>
 
@@ -340,7 +558,7 @@ export default function ActaCapacitacion() {
                   <td colSpan={2}>{desc.jaco}</td>
                 </tr>
                 <tr>
-                  <td className="field-value" colSpan={2}>{form.duracion || "\u00A0"}</td>
+                  <td className="field-value" colSpan={2}>{form.duracion || " "}</td>
                   <td className="field-label" colSpan={2}>&nbsp;</td>
                 </tr>
                 <tr>
@@ -389,10 +607,10 @@ export default function ActaCapacitacion() {
                   const a = attendees[i] || emptyAttendee();
                   return (
                     <tr key={i}>
-                      <td>{a.nombre || "\u00A0"}</td>
-                      <td>{a.cargo || "\u00A0"}</td>
+                      <td>{a.nombre || " "}</td>
+                      <td>{a.cargo || " "}</td>
                       <td style={{ textAlign: "center" }}>
-                        {a.firma ? <img src={a.firma} style={{ height: 22, maxWidth: "95%" }} alt="" /> : "\u00A0"}
+                        {a.firma ? <img src={a.firma} style={{ height: 22, maxWidth: "95%" }} alt="" /> : " "}
                       </td>
                     </tr>
                   );
